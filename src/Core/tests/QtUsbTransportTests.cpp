@@ -1,4 +1,5 @@
 #include "Transport/QtUsbTransport.h"
+#include "Transport/UsbProbeTrace.h"
 #include "Protocol/QuickTimePacket.h"
 
 #include <algorithm>
@@ -31,6 +32,10 @@ int list_calls{};
 int activation_requests{};
 int activation_result{};
 bool allow_activation{};
+int config_result{};
+int config_value{5};
+int open_result{};
+std::vector<std::string> probe_log;
 
 void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
@@ -95,10 +100,14 @@ int LIBUSB_CALL libusb_get_config_descriptor(libusb_device*, std::uint8_t,
     libusb_config_descriptor** result) { *result = descriptor(); return 0; }
 void LIBUSB_CALL libusb_free_config_descriptor(libusb_config_descriptor*) {}
 int LIBUSB_CALL libusb_open(libusb_device*, libusb_device_handle** result) {
+    if (open_result != 0) return open_result;
     *result = &handle; ++open_handles; ++open_calls; return 0;
 }
 void LIBUSB_CALL libusb_close(libusb_device_handle*) { --open_handles; }
-int LIBUSB_CALL libusb_get_configuration(libusb_device_handle*, int* value) { *value = 5; return 0; }
+int LIBUSB_CALL libusb_get_configuration(libusb_device_handle*, int* value) {
+    *value = config_value;
+    return config_result;
+}
 int LIBUSB_CALL libusb_get_string_descriptor_ascii(libusb_device_handle*, std::uint8_t,
     unsigned char* destination, int size) {
     constexpr char serial[] = "fixture";
@@ -151,6 +160,12 @@ int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle* value, unsigned char 
 }
 } // extern "C"
 
+namespace iPhoneMirror::logging {
+void write(Level, std::string_view, std::string_view message) noexcept {
+    probe_log.emplace_back(message);
+}
+} // namespace iPhoneMirror::logging
+
 // Device identity selection is not under test here; restrict the fake backend
 // to its one fixture rather than linking the separate libusb0 backend.
 namespace iPhoneMirror::transport {
@@ -177,6 +192,41 @@ UsbEndpointSet conventional_quicktime_endpoints(const AppleUsbIdentity&) noexcep
 } // namespace iPhoneMirror::transport
 
 namespace {
+void test_probe_diagnostics() {
+    using namespace iPhoneMirror::transport;
+    require(probe_log.empty(), "untraced operations must stay silent");
+    const int requests = activation_requests;
+    auto probe = [](std::string topology) {
+        probe_log.clear();
+        UsbProbeTrace trace("reenumeration", true, 7, std::chrono::steady_clock::now());
+        QtUsbContext usb(true);
+        return usb.find_apple_device({.serial = "fixture", .topology_id = topology}, true);
+    };
+    auto has = [](std::string_view text) {
+        return probe_log.size() == 2 && probe_log.back().find(text) != std::string::npos;
+    };
+    missing_lists = 1;
+    require(!probe("1:1") && has("matched=false") && !has("config_open"), "missing device");
+    open_result = LIBUSB_ERROR_BUSY;
+    require(probe("1:1") && has("config_open_rc=-6") && !has("config_read") && has("active_known=false"),
+        "open error is distinct from a failed configuration read");
+    open_result = 0;
+    config_result = LIBUSB_ERROR_TIMEOUT;
+    require(probe("1:1") && has("config_read_rc=-7") && has("active_known=false") && !has("active_config="),
+        "unknown configuration must not be logged as zero");
+    config_result = 0;
+    config_value = 1;
+    require(probe("1:1") && has("descriptor_config=5 active_known=true active_config=1"),
+        "distinguish an advertised descriptor from the active configuration");
+    config_value = 5;
+    require(probe("") && has("active_config=5") && has("serial_read_ms=") && has("serial_close_ms=") &&
+        has("list_ms=") && has("exit_ms=") && has("attempt=7") && has("elapsed_ms=") &&
+        !has("fixture") && !has("1:1"), "capture timings without device identifiers");
+    require(open_handles == 0 && activation_requests == requests, "probe changed USB lifecycle");
+    UsbProbeTrace::note(" outside_scope");
+    require(probe_log.size() == 2, "probe scope leaked");
+}
+
 void test_activation_after_preflight() {
     using namespace iPhoneMirror::transport;
     QtUsbContext usb(true);
@@ -258,6 +308,7 @@ int main() {
     try {
         test_activation_after_preflight();
         test_partial_timeout_preserves_packet_framing();
+        test_probe_diagnostics();
         std::puts("QuickTime USB transport tests passed.");
         return 0;
     } catch (const std::exception& error) {

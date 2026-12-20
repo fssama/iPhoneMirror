@@ -17,6 +17,7 @@
 #include "Protocol/QuickTimePacket.h"
 #include "Transport/LibUsb0Transport.h"
 #include "Transport/QtUsbTransport.h"
+#include "Transport/UsbProbeTrace.h"
 
 #include <Windows.h>
 #include <cfgmgr32.h>
@@ -485,7 +486,10 @@ UsbConfigurationRestoreResult restore_qt_configuration(bool use_usbdk,
     bool primary_request_sent = false) noexcept {
     const auto backend = use_usbdk ? std::string_view("usbdk") :
         std::string_view("libusb1");
+    const auto restore_start = std::chrono::steady_clock::now();
+    unsigned attempt{};
     return restore_usb_configuration(backend, [&] {
+        transport::UsbProbeTrace trace("restore", use_usbdk, ++attempt, restore_start);
         transport::QtUsbContext context(use_usbdk);
         const auto device = find_device(context, identity);
         if (!device) return detail::UsbConfigurationObservation::Missing;
@@ -493,6 +497,7 @@ UsbConfigurationRestoreResult restore_qt_configuration(bool use_usbdk,
             ? detail::UsbConfigurationObservation::QuickTime
             : detail::UsbConfigurationObservation::Normal;
     }, [&] {
+        transport::UsbProbeTrace trace("restore_control", use_usbdk, attempt, restore_start);
         transport::QtUsbContext context(use_usbdk);
         (void)transport::QtUsbConnection::disable_quicktime_configuration(
             context, identity);
@@ -2473,13 +2478,18 @@ void CaptureSession::run(std::stop_token stop_token) noexcept {
                     "usb_activation requested device_fp={} acknowledged={} expected_qt_config={}",
                     device_fp, activation_acknowledged,
                     identity.expected_quicktime_configuration));
-                qt_context.reset();
+                {
+                    transport::UsbProbeTrace trace("activation_release", use_usbdk, 1,
+                        std::chrono::steady_clock::now());
+                    qt_context.reset();
+                }
                 set_state(State::WaitingForDevice,
                     L"等待 Apple 设备以 QuickTime 配置重新连接");
                 failure_stage = FailureStage::DeviceReenumeration;
                 failure_code = -2102;
-                const auto deadline = std::chrono::steady_clock::now() +
-                    std::chrono::seconds(20);
+                const auto reenumeration_start = std::chrono::steady_clock::now();
+                const auto deadline = reenumeration_start + std::chrono::seconds(20);
+                unsigned attempt{};
                 std::string last_usb_diagnostic;
                 do {
                     if (stop_token.stop_requested()) {
@@ -2488,9 +2498,13 @@ void CaptureSession::run(std::stop_token stop_token) noexcept {
                         return;
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                    transport::UsbProbeTrace trace("reenumeration", use_usbdk, ++attempt, reenumeration_start);
                     try {
                         qt_context = std::make_unique<transport::QtUsbContext>(use_usbdk);
                         device = qt_context->find_apple_device(identity, true);
+                        transport::UsbProbeTrace::note(" active_matches={} past_deadline={} stop_requested={}",
+                            device && quicktime_active(), std::chrono::steady_clock::now() >= deadline,
+                            stop_token.stop_requested());
                         const auto diagnostic = device
                             ? std::format("target_ready=true config={} interface={}",
                                 device->quicktime_endpoints.configuration,
@@ -2508,6 +2522,7 @@ void CaptureSession::run(std::stop_token stop_token) noexcept {
                             device->active_configuration ==
                                 device->quicktime_endpoints.configuration) break;
                     } catch (const std::exception& error) {
+                        transport::UsbProbeTrace::note(" lookup_exception=true");
                         qt_context.reset();
                         logging::write(logging::Level::Warning, "usb",
                             std::format("usb_reenumeration pending device_fp={} backend={} error={}",

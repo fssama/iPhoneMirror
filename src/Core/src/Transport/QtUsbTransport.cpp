@@ -1,4 +1,5 @@
 #include "Transport/QtUsbTransport.h"
+#include "Transport/UsbProbeTrace.h"
 #include "Transport/AppleUsbIdentityCache.h"
 
 #include <Windows.h>
@@ -48,7 +49,9 @@ bool usbdk_helper_installed() noexcept {
 }
 
 struct DeviceListDeleter {
-    void operator()(libusb_device** devices) const noexcept { if (devices) libusb_free_device_list(devices, 1); }
+    void operator()(libusb_device** devices) const noexcept {
+        if (devices) UsbProbeTrace::timed("list_free", [&] { libusb_free_device_list(devices, 1); });
+    }
 };
 
 struct ConfigDeleter {
@@ -138,12 +141,16 @@ std::string serial_for(libusb_device* device, const libusb_device_descriptor& de
     bool& can_open, UsbHandle* keep_open = nullptr) {
     if (descriptor.iSerialNumber == 0) return {};
     libusb_device_handle* handle{};
-    const int open_result = libusb_open(device, &handle);
+    const int open_result = UsbProbeTrace::measure("serial_open", [&] { return libusb_open(device, &handle); });
     if (open_result != LIBUSB_SUCCESS || !handle) return {};
     can_open = true;
-    UsbHandle guard(handle, &libusb_close);
+    UsbHandle guard(handle, [](libusb_device_handle* value) {
+        UsbProbeTrace::timed("serial_close", [&] { libusb_close(value); });
+    });
     unsigned char buffer[256]{};
-    const int length = libusb_get_string_descriptor_ascii(handle, descriptor.iSerialNumber, buffer, sizeof(buffer));
+    const int length = UsbProbeTrace::measure("serial_read", [&] {
+        return libusb_get_string_descriptor_ascii(handle, descriptor.iSerialNumber, buffer, sizeof(buffer));
+    });
     if (keep_open && length > 0) *keep_open = std::move(guard);
     return length > 0 ? std::string(reinterpret_cast<char*>(buffer), static_cast<std::size_t>(length)) : std::string{};
 }
@@ -151,21 +158,23 @@ std::string serial_for(libusb_device* device, const libusb_device_descriptor& de
 void populate_active_configuration(libusb_device* device,
     AppleUsbDevice& info) noexcept {
     libusb_device_handle* handle{};
-    if (libusb_open(device, &handle) != LIBUSB_SUCCESS || !handle) return;
+    const int opened = UsbProbeTrace::measure("config_open", [&] { return libusb_open(device, &handle); });
+    if (opened != LIBUSB_SUCCESS || !handle) return;
     int configuration{};
-    if (libusb_get_configuration(handle, &configuration) == LIBUSB_SUCCESS &&
+    const int result = UsbProbeTrace::measure("config_read", [&] { return libusb_get_configuration(handle, &configuration); });
+    if (result == LIBUSB_SUCCESS &&
         configuration >= 0 && configuration <= 0xff) {
         info.active_configuration = static_cast<std::uint8_t>(configuration);
         info.active_configuration_known = true;
     }
-    libusb_close(handle);
+    UsbProbeTrace::timed("config_close", [&] { libusb_close(handle); });
 }
 
 libusb_device* find_device(const QtUsbContext& context,
     const AppleUsbIdentity& identity, AppleUsbDevice& info,
     bool require_quicktime = false, UsbHandle* activation_handle = nullptr) {
     libusb_device** raw_devices{};
-    const auto count = libusb_get_device_list(context.native(), &raw_devices);
+    const auto count = UsbProbeTrace::measure("list", [&] { return libusb_get_device_list(context.native(), &raw_devices); });
     if (count < 0) throw UsbError("libusb_get_device_list", static_cast<int>(count));
     std::unique_ptr<libusb_device*, DeviceListDeleter> devices(raw_devices);
     std::vector<AppleUsbDevice> candidates;
@@ -235,20 +244,28 @@ libusb_device* find_device(const QtUsbContext& context,
             }
         }
     }
+    UsbProbeTrace::note(" candidates={} matched={}", candidates.size(), selection.index.has_value());
     if (!selection.index) return nullptr;
     const auto selected_index = *selection.index;
     auto& selected_info = candidates[selected_index];
-    populate_descriptor_summary(candidate_devices[selected_index],
-        candidate_descriptors[selected_index], selected_info);
-    selected_info.mux_endpoints = endpoints_for(candidate_devices[selected_index],
-        UsbMuxSubclass);
-    selected_info.quicktime_endpoints = endpoints_for(
-        candidate_devices[selected_index], QuickTimeSubclass);
+    UsbProbeTrace::timed("descriptors", [&] {
+        populate_descriptor_summary(candidate_devices[selected_index],
+            candidate_descriptors[selected_index], selected_info);
+        selected_info.mux_endpoints = endpoints_for(candidate_devices[selected_index],
+            UsbMuxSubclass);
+        selected_info.quicktime_endpoints = endpoints_for(
+            candidate_devices[selected_index], QuickTimeSubclass);
+    });
     selected_info.mux_configuration =
         selected_info.mux_endpoints.configuration != 0;
     selected_info.quicktime_configuration =
         selected_info.quicktime_endpoints.configuration != 0;
     populate_active_configuration(candidate_devices[selected_index], selected_info);
+    UsbProbeTrace::note(" qt_descriptor={} descriptor_config={} active_known={}",
+        selected_info.quicktime_configuration, selected_info.quicktime_endpoints.configuration,
+        selected_info.active_configuration_known);
+    if (selected_info.active_configuration_known)
+        UsbProbeTrace::note(" active_config={}", selected_info.active_configuration);
     if (require_quicktime && !selected_info.quicktime_configuration)
         return nullptr;
     info = std::move(selected_info);
@@ -262,10 +279,12 @@ UsbError::UsbError(std::string operation, int code)
     : std::runtime_error(std::format("{} failed: {} ({})", operation, libusb_error_name(code), code)), code_(code) {}
 
 QtUsbContext::QtUsbContext(bool use_usbdk) {
-    const int result = libusb_init(&context_);
+    const int result = UsbProbeTrace::measure("init", [&] { return libusb_init(&context_); });
     if (result != LIBUSB_SUCCESS) throw UsbError("libusb_init", result);
     if (use_usbdk) {
-        const int option_result = libusb_set_option(context_, LIBUSB_OPTION_USE_USBDK);
+        const int option_result = UsbProbeTrace::measure("usbdk_option", [&] {
+            return libusb_set_option(context_, LIBUSB_OPTION_USE_USBDK);
+        });
         if (option_result != LIBUSB_SUCCESS) {
             libusb_exit(context_);
             context_ = nullptr;
@@ -275,7 +294,9 @@ QtUsbContext::QtUsbContext(bool use_usbdk) {
     }
 }
 
-QtUsbContext::~QtUsbContext() { if (context_) libusb_exit(context_); }
+QtUsbContext::~QtUsbContext() {
+    if (context_) UsbProbeTrace::timed("exit", [&] { libusb_exit(context_); });
+}
 
 std::vector<AppleUsbDevice> QtUsbContext::enumerate() const {
     libusb_device** raw_devices{};
