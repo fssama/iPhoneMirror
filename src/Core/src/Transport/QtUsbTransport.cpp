@@ -1,3 +1,4 @@
+#include "Transport/UsbProbeTrace.h"
 #include "Transport/QtUsbTransport.h"
 #include "Transport/AppleUsbIdentityCache.h"
 
@@ -167,7 +168,7 @@ std::string serial_for(libusb_device* device, const libusb_device_descriptor& de
         return {};
     }
     libusb_device_handle* handle{};
-    const int open_result = libusb_open(device, &handle);
+    const int open_result = UsbProbeTrace::measure("serial_open", [&] { return libusb_open(device, &handle); });
     if (open_result != LIBUSB_SUCCESS || !handle) {
         if (lookup) lookup->failed("open_failed", open_result);
         return {};
@@ -175,7 +176,9 @@ std::string serial_for(libusb_device* device, const libusb_device_descriptor& de
     can_open = true;
     UsbHandle guard(handle, &libusb_close);
     unsigned char buffer[256]{};
-    const int length = libusb_get_string_descriptor_ascii(handle, descriptor.iSerialNumber, buffer, sizeof(buffer));
+    const int length = UsbProbeTrace::measure("serial_read", [&] {
+        return libusb_get_string_descriptor_ascii(handle, descriptor.iSerialNumber, buffer, sizeof(buffer));
+    });
     if (lookup && length <= 0) lookup->failed("serial_read", length);
     if (keep_open && length > 0) *keep_open = std::move(guard);
     return length > 0 ? std::string(reinterpret_cast<char*>(buffer), static_cast<std::size_t>(length)) : std::string{};
@@ -183,7 +186,7 @@ std::string serial_for(libusb_device* device, const libusb_device_descriptor& de
 
 void read_active_configuration(libusb_device_handle* handle, AppleUsbDevice& info) noexcept {
     int configuration{};
-    if (libusb_get_configuration(handle, &configuration) == LIBUSB_SUCCESS &&
+    if (UsbProbeTrace::measure("config_read", [&] { return libusb_get_configuration(handle, &configuration); }) == LIBUSB_SUCCESS &&
         configuration >= 0 && configuration <= 0xff) {
         info.active_configuration = static_cast<std::uint8_t>(configuration);
         info.active_configuration_known = true;
@@ -208,7 +211,7 @@ struct MatchedDevice {
 // Keep the exact handle that supplied the matching serial across both steps.
 std::optional<MatchedDevice> find_device(const QtUsbContext& context,
     const AppleUsbIdentity& identity, LookupPurpose purpose,
-    ActivationLookup* lookup = nullptr, std::stop_token stop = {}) {
+    ActivationLookup* lookup = nullptr, std::stop_token stop = {}, bool require_quicktime = false) {
     if (identity.serial.empty() && purpose != LookupPurpose::Inspect) return std::nullopt;
     const auto check_pending = [&] {
         if (stop.stop_requested()) throw std::runtime_error("USB activation cancelled");
@@ -216,7 +219,9 @@ std::optional<MatchedDevice> find_device(const QtUsbContext& context,
     };
     check_pending();
     libusb_device** raw_devices{};
-    const auto count = libusb_get_device_list(context.native(), &raw_devices);
+    const auto count = UsbProbeTrace::measure("list", [&] {
+        return libusb_get_device_list(context.native(), &raw_devices);
+    });
     if (lookup && (count == LIBUSB_ERROR_BUSY || count == LIBUSB_ERROR_NO_DEVICE ||
             count == LIBUSB_ERROR_IO || count == LIBUSB_ERROR_TIMEOUT ||
             count == LIBUSB_ERROR_INTERRUPTED)) {
@@ -249,6 +254,7 @@ std::optional<MatchedDevice> find_device(const QtUsbContext& context,
         candidate_devices.push_back(raw_devices[index]);
         candidate_descriptors.push_back(descriptor);
     }
+    UsbProbeTrace::note(" candidates={}", candidates.size());
     MatchedDevice match;
     std::optional<std::size_t> selected;
     if (identity.serial.empty()) {
@@ -273,6 +279,17 @@ std::optional<MatchedDevice> find_device(const QtUsbContext& context,
             if (detail) detail->failed("mismatch", 0);
             if (!candidate.serial.empty() && !apple_usb_serial_equal(candidate.serial, identity.serial))
                 continue; // Already held by another active session.
+            // During re-enumeration UsbDk may block even on the serial open.
+            // Reject unusable descriptors first, but still verify every eligible
+            // device by serial and read its configuration on that same handle.
+            if (require_quicktime) {
+                const auto endpoints = endpoints_for(candidate_devices[index], QuickTimeSubclass);
+                check_pending();
+                if (!endpoints.configuration) {
+                    UsbProbeTrace::note(" skip=no_qt_endpoints");
+                    continue;
+                }
+            }
             UsbHandle probe(nullptr, &libusb_close);
             candidate.serial = serial_for(candidate_devices[index], candidate_descriptors[index],
                 candidate.can_open, &probe, detail);
@@ -304,8 +321,14 @@ std::optional<MatchedDevice> find_device(const QtUsbContext& context,
     info.quicktime_endpoints = endpoints_for(device, QuickTimeSubclass);
     info.mux_configuration = info.mux_endpoints.configuration != 0;
     info.quicktime_configuration = info.quicktime_endpoints.configuration != 0;
+    if (require_quicktime && !info.quicktime_configuration) {
+        UsbProbeTrace::note(" skip=no_qt_endpoints");
+        return std::nullopt;
+    }
     if (match.handle) read_active_configuration(match.handle.get(), info);
     else populate_active_configuration(device, info);
+    UsbProbeTrace::note(" descriptor_config={} active_known={} active_config={}",
+        info.quicktime_endpoints.configuration, info.active_configuration_known, info.active_configuration);
     return match;
 }
 
@@ -362,7 +385,7 @@ std::vector<AppleUsbDevice> QtUsbContext::enumerate() const {
 
 std::optional<AppleUsbDevice> QtUsbContext::find_apple_device(
     const AppleUsbIdentity& identity, bool require_quicktime, std::stop_token stop) const {
-    auto match = find_device(*this, identity, LookupPurpose::Inspect, nullptr, stop);
+    auto match = find_device(*this, identity, LookupPurpose::Inspect, nullptr, stop, require_quicktime);
     if (!match || (require_quicktime && !match->info.quicktime_configuration))
         return std::nullopt;
     return std::move(match->info);

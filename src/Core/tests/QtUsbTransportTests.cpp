@@ -1,4 +1,5 @@
 #include "Transport/QtUsbTransport.h"
+#include "Transport/UsbProbeTrace.h"
 #include "Protocol/QuickTimePacket.h"
 
 #include <algorithm>
@@ -15,6 +16,13 @@
 struct libusb_context { bool usbdk{}; };
 struct libusb_device {};
 struct libusb_device_handle {};
+
+namespace iPhoneMirror::logging {
+static std::string last_probe;
+void write(Level, std::string_view, std::string_view message) noexcept {
+    last_probe = message;
+}
+} // namespace iPhoneMirror::logging
 
 namespace {
 int contexts{};
@@ -43,6 +51,7 @@ std::deque<Transfer> transfers;
 int bulk_calls{};
 int open_handles{};
 int open_calls{};
+bool expose_qt{true};
 int claims{};
 int unexpected_calls{};
 int missing_lists{};
@@ -71,7 +80,7 @@ libusb_config_descriptor* descriptor() {
     }
     alternate.bInterfaceNumber = 3;
     alternate.bInterfaceClass = 0xff;
-    alternate.bInterfaceSubClass = 0x2a;
+    alternate.bInterfaceSubClass = expose_qt ? 0x2a : 0xfe;
     alternate.bNumEndpoints = static_cast<std::uint8_t>(endpoints.size());
     alternate.endpoint = endpoints.data();
     interface_group.altsetting = &alternate;
@@ -230,6 +239,34 @@ UsbEndpointSet conventional_quicktime_endpoints(const AppleUsbIdentity&) noexcep
 } // namespace iPhoneMirror::transport
 
 namespace {
+void test_descriptor_gate() {
+    using namespace iPhoneMirror::transport;
+    QtUsbContext usb(true);
+    const AppleUsbIdentity id{.serial = "fixture", .topology_id = "1:1"};
+    expose_qt = false;
+    for (unsigned i = 1; i <= 11; ++i) {
+        UsbProbeTrace trace("reenumeration", true, i, std::chrono::steady_clock::now());
+        require(!usb.find_apple_device(id, true), "unexpected QuickTime match");
+    }
+    const auto& log = iPhoneMirror::logging::last_probe;
+    require(log.find("skip=no_qt_endpoints") != std::string::npos &&
+        log.find("fixture") == std::string::npos && log.find("serial_open") == std::string::npos,
+        "report the skipped probe without identity or an open");
+    require(open_calls == 0 && serial_reads == 0, "missing QuickTime endpoints must not open USB");
+    auto normal = usb.find_apple_device(id, false);
+    require(normal && normal->active_configuration_known && open_calls == 1,
+        "ordinary inspection must still open a device without QuickTime");
+    expose_qt = true;
+    active_configuration = 0;
+    auto pending = usb.find_apple_device(id, true);
+    require(pending && !pending->quicktime_active() && open_calls == 2, "configuration zero is not ready");
+    active_configuration = 5;
+    auto ready = usb.find_apple_device(id, true);
+    require(ready && ready->quicktime_active() && open_calls == 3 && !open_handles,
+        "QuickTime must recover and verify the active configuration");
+    open_calls = serial_reads = list_calls = 0;
+}
+
 void test_reenumerated_identity() {
     using namespace iPhoneMirror::transport;
     QtUsbContext usb(true);
@@ -467,6 +504,7 @@ void test_partial_timeout_preserves_packet_framing() {
 
 int main() {
     try {
+        test_descriptor_gate();
         test_reenumerated_identity();
         test_stale_activation_state();
         list_calls = open_calls = 0;

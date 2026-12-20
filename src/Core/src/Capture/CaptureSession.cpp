@@ -7,6 +7,7 @@
 #include "Capture/UsbDisplaySize.h"
 
 #include "Transport/UsbMuxClient.h"
+#include "Transport/UsbProbeTrace.h"
 
 #include "Media/MediaFoundationDecoder.h"
 #include "Media/BundledH264Decoder.h"
@@ -524,7 +525,10 @@ UsbConfigurationRestoreResult restore_qt_configuration(bool use_usbdk,
     const auto backend = use_usbdk ? std::string_view("usbdk") :
         std::string_view("libusb1");
     unsigned normal_samples{};
+    const auto restore_start = std::chrono::steady_clock::now();
+    unsigned restore_attempt{};
     return restore_usb_configuration(backend, [&] {
+        transport::UsbProbeTrace trace("restore", use_usbdk, ++restore_attempt, restore_start);
         const auto previous = std::exchange(normal_samples, 0U);
         transport::QtUsbContext context(use_usbdk);
         const auto device = find_device(context, identity);
@@ -2526,16 +2530,20 @@ void CaptureSession::run(std::stop_token stop_token) noexcept {
                     L"等待 Apple 设备以 QuickTime 配置重新连接");
                 failure_stage = FailureStage::DeviceReenumeration;
                 failure_code = -2102;
-                const auto deadline = std::chrono::steady_clock::now() +
-                    std::chrono::seconds(20);
+                const auto probe_start = std::chrono::steady_clock::now();
+                const auto deadline = probe_start + std::chrono::seconds(20);
+                unsigned probe_attempt{};
                 std::string last_usb_diagnostic;
                 do {
                     device.reset();
                     qt_context.reset();
                     wait_for_usb(std::chrono::milliseconds(250));
                     try {
+                        transport::UsbProbeTrace trace("reenumeration", use_usbdk, ++probe_attempt, probe_start);
                         qt_context = std::make_unique<transport::QtUsbContext>(use_usbdk);
                         device = qt_context->find_apple_device(identity, true, stop_token);
+                        transport::UsbProbeTrace::note(" active_matches={} past_deadline={}",
+                            device && device->quicktime_active(), std::chrono::steady_clock::now() >= deadline);
                         const auto diagnostic = device
                             ? std::format("target_ready={} config={} interface={}",
                                 device->quicktime_active(),
