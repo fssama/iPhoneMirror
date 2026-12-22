@@ -122,6 +122,46 @@ class DeviceActionTests(unittest.IsolatedAsyncioTestCase):
                             await bridge._restart_projection_daemons(Mock())
                     self.assertEqual(control.kill.await_args_list, expected)
 
+    async def test_projection_process_diagnostics_report_counts_not_private_values(self):
+        sharing = dict(pid=41, name='sharingd', realAppName='/usr/libexec/sharingd',
+                       isApplication=False)
+        private_path = '/private/secret-device-value/mediaserverd'
+        media_path = '/usr/sbin/mediaserverd'
+        cases = (
+            ([], ('name_matches=0', 'exact_matches=0')),
+            ([dict(pid=987654, name='mediaserverd', realAppName=private_path, isApplication=False)],
+             ('name_matches=1', 'path_matches=0', 'path_unknown=0', 'exact_matches=0')),
+            ([dict(pid=987654, name='mediaserverd', realAppName=None, isApplication=False)],
+             ('path_unknown=1', 'exact_matches=0')),
+            ([dict(pid=987654, name='mediaserverd', realAppName=media_path, isApplication=0)],
+             ('non_application=0', 'application_unknown=1', 'exact_matches=0')),
+            ([dict(pid=True, name='mediaserverd', realAppName=media_path, isApplication=False)],
+             ('valid_pid=0', 'exact_matches=0')),
+            ([dict(pid=987654, name='mediaserverd', realAppName=media_path, isApplication=False)] * 2,
+             ('name_matches=2', 'exact_matches=2')),
+        )
+        for media_rows, fields in cases:
+            with self.subTest(fields=fields):
+                info = AsyncMock()
+                info.__aenter__.return_value = info
+                info.proclist.return_value = [sharing, *media_rows]
+                control = AsyncMock()
+                control.__aenter__.return_value = control
+                prefix = 'pymobiledevice3.services.dvt.instruments.'
+                with patch(prefix + 'dvt_provider.DvtProvider', return_value=AsyncMock()), \
+                     patch(prefix + 'device_info.DeviceInfo', return_value=info), \
+                     patch(prefix + 'process_control.ProcessControl', return_value=control):
+                    with self.assertRaisesRegex(RuntimeError, 'Cannot identify the device process mediaserverd') as caught:
+                        await bridge._restart_projection_daemons(Mock())
+                    message = str(caught.exception)
+                    for field in fields:
+                        self.assertIn(field, message)
+                    self.assertNotIn(private_path, message)
+                    self.assertNotIn('987654', message)
+                    self.assertLessEqual(len(message), 300)
+                info.execname_for_pid.assert_not_awaited()
+                control.kill.assert_not_awaited()
+
 
 if __name__ == '__main__':
     unittest.main()

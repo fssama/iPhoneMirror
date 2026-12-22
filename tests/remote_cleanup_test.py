@@ -1,5 +1,6 @@
 """Real SDK RemoteXPC teardown at retry and media-auth boundaries."""
 import asyncio
+import contextlib
 import socket
 import sys
 import unittest
@@ -11,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import usb_touch_bridge as b
 from pymobiledevice3.remote.remote_service import RemoteService
 from pymobiledevice3.remote.remotexpc import RemoteXPCConnection
+from pymobiledevice3.remote.tunnel_service import CoreDeviceTunnelProxy
+from pymobiledevice3.service_connection import ServiceConnection
 
 
 class RemoteCleanupTests(unittest.IsolatedAsyncioTestCase):
@@ -32,6 +35,121 @@ class RemoteCleanupTests(unittest.IsolatedAsyncioTestCase):
         service = RemoteService(parent, 'test.hid')
         service._service = connection
         return service, raw, closing
+
+    def proxy_service(self, *, stall=False):
+        raw, peer = socket.socketpair()
+        self.addCleanup(raw.close)
+        self.addCleanup(peer.close)
+        connection = ServiceConnection(raw)
+        closing = asyncio.Event()
+        if stall:
+            async def wait_closed():
+                closing.set()
+                await asyncio.Event().wait()
+            connection.writer = SimpleNamespace(
+                close=Mock(), wait_closed=wait_closed,
+                transport=SimpleNamespace(abort=Mock(side_effect=raw.close)))
+        return CoreDeviceTunnelProxy(connection, 'test-device'), connection, raw, closing
+
+    async def test_proxy_cleanup_uses_real_sdk_close(self):
+        proxy, connection, raw, _ = self.proxy_service()
+        session = b.TouchSession(SimpleNamespace(emit=AsyncMock()), 120)
+        self.assertFalse(hasattr(proxy, '__aexit__'))
+        await session._close_remote_service(proxy, 'projection_recovery_proxy')
+        self.assertEqual(-1, raw.fileno())
+        self.assertIsNone(connection.socket)
+        session.ipc.emit.assert_not_awaited()
+
+    async def test_proxy_close_timeout_aborts_owned_transport_and_warns(self):
+        proxy, connection, raw, closing = self.proxy_service(stall=True)
+        writer = connection.writer
+        session = b.TouchSession(SimpleNamespace(emit=AsyncMock()), 120)
+        with patch.object(b, 'HID_CLEANUP_TIMEOUT_SECONDS', .01):
+            await session._close_remote_service(proxy, 'projection_recovery_proxy')
+        self.assertTrue(closing.is_set())
+        writer.transport.abort.assert_called_once()
+        self.assertEqual(-1, raw.fileno())
+        self.assertIsNone(connection.socket)
+        report = session.ipc.emit.await_args.args[0]
+        self.assertEqual('cleanup_stage_failed', report['code'])
+        self.assertIn('stage=projection_recovery_proxy error=TimeoutError', report['message'])
+
+    async def test_proxy_close_cancellation_aborts_owned_transport_and_propagates(self):
+        proxy, connection, raw, closing = self.proxy_service(stall=True)
+        writer = connection.writer
+        session = b.TouchSession(SimpleNamespace(emit=AsyncMock()), 120)
+        task = asyncio.create_task(session._close_remote_service(proxy, 'projection_recovery_proxy'))
+        await asyncio.wait_for(closing.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        writer.transport.abort.assert_called_once()
+        self.assertEqual(-1, raw.fileno())
+        self.assertIsNone(connection.socket)
+        session.ipc.emit.assert_not_awaited()
+
+    async def test_proxy_close_failure_closes_owned_raw_socket_and_warns(self):
+        proxy, _, raw, _ = self.proxy_service()
+        session = b.TouchSession(SimpleNamespace(emit=AsyncMock()), 120)
+        with patch.object(proxy, 'close', AsyncMock(side_effect=OSError('close failed'))):
+            await session._close_remote_service(proxy, 'projection_recovery_proxy')
+        self.assertEqual(-1, raw.fileno())
+        report = session.ipc.emit.await_args.args[0]
+        self.assertEqual('cleanup_stage_failed', report['code'])
+        self.assertIn('stage=projection_recovery_proxy error=OSError', report['message'])
+
+    async def test_projection_recovery_releases_proxy_after_success_or_process_failure(self):
+        udid = '00008101-0000000000000001'
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                proxy, connection, raw, _ = self.proxy_service()
+                session = b.TouchSession(SimpleNamespace(emit=AsyncMock()), 120)
+                lockdown = SimpleNamespace(product_version='27.3', udid=udid)
+                resources = []
+                tun = SimpleNamespace(set_peer=Mock())
+                tunnel = SimpleNamespace(address='fd00::1', port=1,
+                                         client=SimpleNamespace(tun=tun))
+
+                @contextlib.asynccontextmanager
+                async def bounded_tunnel(service):
+                    self.assertIs(service, proxy)
+                    try:
+                        yield tunnel
+                    finally:
+                        resources.append('tunnel')
+
+                @contextlib.asynccontextmanager
+                async def dial_plane(*_):
+                    try:
+                        yield SimpleNamespace(dial=AsyncMock())
+                    finally:
+                        resources.append('dial')
+
+                async def connect(rsd):
+                    rsd.udid = udid
+
+                async def rsd_close(_):
+                    resources.append('rsd')
+
+                error = RuntimeError('Cannot identify the device process mediaserverd.')
+                restart = AsyncMock(side_effect=error if fail else None)
+                with patch.object(CoreDeviceTunnelProxy, 'create', AsyncMock(return_value=proxy)), \
+                     patch.object(session, '_bounded_tunnel', bounded_tunnel), \
+                     patch('pymobiledevice3.remote.userspace_tunnel.UserspaceDialPlane', dial_plane), \
+                     patch.object(b.RemoteServiceDiscoveryService, 'connect', new=connect), \
+                     patch.object(b.RemoteServiceDiscoveryService, 'close', new=rsd_close), \
+                     patch.object(b, '_restart_projection_daemons', restart):
+                    if fail:
+                        with self.assertRaises(RuntimeError) as caught:
+                            await b._recover_wired_projection(session, lockdown, udid)
+                        self.assertIs(caught.exception, error)
+                    else:
+                        await b._recover_wired_projection(session, lockdown, udid)
+                restart.assert_awaited_once()
+                self.assertEqual(['rsd', 'dial', 'tunnel'], resources)
+                self.assertEqual(-1, raw.fileno())
+                self.assertIsNone(connection.socket)
+                session.ipc.emit.assert_not_awaited()
 
     async def test_candidate_cleanup_timeout_aborts_only_candidate_connection(self):
         service, raw, _ = self.stalled_service()

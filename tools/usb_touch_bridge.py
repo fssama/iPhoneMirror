@@ -230,6 +230,33 @@ async def _drain_media(transport, health: MediaStreamHealth, sink=None):
 
 
 async def _bounded_remote_exit(service, timeout):
+    if isinstance(service, CoreDeviceTunnelProxy):
+        # The pinned SDK proxy is close-only, not an async context manager.
+        # Its ServiceConnection clears the references even on cancellation.
+        # Retain only its own transport for forced cleanup, never the parent
+        # Lockdown connection.
+        connection = service._service
+        writer, sock = connection.writer, connection.socket
+        closed = False
+        try:
+            async with asyncio.timeout(timeout):
+                await service.close()
+            closed = True
+        finally:
+            if not closed:
+                aborted = False
+                if writer is not None:
+                    try:
+                        writer.transport.abort()
+                        aborted = True
+                    except Exception:
+                        pass
+                # When there is no usable stream transport, close the owned
+                # raw socket. Otherwise abort owns its socket's teardown.
+                if not aborted and sock is not None:
+                    with contextlib.suppress(Exception):
+                        sock.close()
+        return
     # A candidate owns its RemoteXPC channel, not its parent RSD. Keep the
     # writer before SDK teardown: cancelled wait_closed may retain the channel
     # while retry opens another one on the same still-live tunnel.
@@ -6884,12 +6911,25 @@ async def _restart_projection_daemons(provider) -> None:
         processes = await info.proclist()
         targets = []
         for name, path in daemon_paths.items():
-            matches = [row['pid'] for row in processes
-                       if isinstance(row, dict) and row.get('name') == name
-                       and row.get('realAppName') == path and row.get('isApplication') is False
+            named = [row for row in processes
+                     if isinstance(row, dict) and row.get('name') == name]
+            matches = [row['pid'] for row in named
+                       if row.get('realAppName') == path and row.get('isApplication') is False
                        and type(row.get('pid')) is int and row['pid'] > 1]
             if len(matches) != 1:
-                raise RuntimeError(f'Cannot identify the device process {name}.')
+                # Diagnostics only: no raw app paths, process list, PIDs or
+                # device identifiers. Keep the same exact identity predicate.
+                path_matches = sum(row.get('realAppName') == path for row in named)
+                path_unknown = sum(not isinstance(row.get('realAppName'), str) for row in named)
+                non_app = sum(row.get('isApplication') is False for row in named)
+                app_unknown = sum(type(row.get('isApplication')) is not bool for row in named)
+                valid_pid = sum(type(row.get('pid')) is int and row['pid'] > 1 for row in named)
+                raise RuntimeError(
+                    f'Cannot identify the device process {name}. '
+                    f'name_matches={len(named)} path_matches={path_matches} '
+                    f'path_unknown={path_unknown} non_application={non_app} '
+                    f'application_unknown={app_unknown} valid_pid={valid_pid} '
+                    f'exact_matches={len(matches)}.')
             targets.append((matches[0], path))
         async with ProcessControl(dvt) as control:
             for pid, path in targets:
