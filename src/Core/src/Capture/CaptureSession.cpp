@@ -2642,13 +2642,11 @@ void CaptureSession::run(std::stop_token stop_token) noexcept {
         std::uint64_t usb_reads{}, usb_empty_reads{};
         double max_usb_read_ms{}, max_usb_reply_ms{}, max_packet_batch_ms{};
         detail::DisplayReconfigureGate display_reconfigure;
-        auto ping_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        detail::QuickTimePingWatchdog ping_watchdog(started);
         std::optional<std::chrono::steady_clock::time_point>
             first_video_wait_started;
         bool missing_decoded_frame_recovery_attempted{};
         auto next_decoded_frame_check = std::chrono::steady_clock::time_point::min();
-        auto ping_recovery_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-        bool ping_recovery_attempted{};
         bool ping_recovery_write_timed_out{};
         detail::FastStreamReconnectGate fast_stream_reconnect_gate;
         detail::StreamingSilenceWatchdog media_silence_watchdog;
@@ -2843,19 +2841,13 @@ void CaptureSession::run(std::stop_token stop_token) noexcept {
                     media_silence_watchdog.arm(std::chrono::steady_clock::now());
                     video_silence_watchdog.arm(std::chrono::steady_clock::now());
                     first_video_wait_started.reset();
-                    ping_recovery_attempted = true;
-                    ping_deadline = std::chrono::steady_clock::now() +
-                        std::chrono::seconds(8);
-                    ping_recovery_deadline = std::chrono::steady_clock::now() +
-                        std::chrono::seconds(1);
+                    ping_watchdog.restart_after_ping(std::chrono::steady_clock::now());
                     logging::write(
                         "quicktime_fast_reconnect sent=true usb_configuration=retained");
                 } catch (const std::exception& error) {
                     ping_recovery_write_timed_out = std::string_view(error.what()) == LibUsb0WriteTimeoutDiagnostic;
-                    if (ping_recovery_write_timed_out) {
-                        ping_recovery_attempted = true;
-                        ping_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-                    }
+                    if (ping_recovery_write_timed_out)
+                        ping_watchdog.restart_after_ping(std::chrono::steady_clock::now());
                     logging::write(logging::Level::Warning, "usb", std::format(
                         "quicktime_fast_reconnect send_failed={} usb_configuration=retained",
                         error.what()));
@@ -2896,43 +2888,6 @@ void CaptureSession::run(std::stop_token stop_token) noexcept {
                         logging::write("quicktime_fast_reconnect requested=no_decoded_frame usb_configuration=retained");
                     }
                 }
-            }
-            if (count == 0) {
-                request_fast_reconnect_for_missing_frame_rate();
-                detect_streaming_media_silence();
-                if (!ping_recovery_attempted &&
-                    protocol.state() == quicktime::SessionState::WaitingForPing &&
-                    std::chrono::steady_clock::now() >= ping_recovery_deadline) {
-                    ping_recovery_attempted = true;
-                    try {
-                        // A freshly activated Apple QuickTime configuration
-                        // can expose and claim its bulk pipes before iOS starts
-                        // the endpoint. The reference libusb0 path performs
-                        // this one control kick after the first read timeout.
-                        // Never send it while adopting an existing session.
-                        if (newly_activated_libusb0)
-                            usb->recover_handshake();
-                        usb->write(quicktime::make_ping(), 1000);
-                        logging::write(std::format(
-                            "quicktime_handshake recovery_sent=true control_kick={}",
-                            newly_activated_libusb0));
-                    } catch (const std::exception& error) {
-                        // Some libusb0 filter builds report a cancelled OUT
-                        // request while the device still processes the kick.
-                        ping_recovery_write_timed_out = std::string_view(error.what()) == LibUsb0WriteTimeoutDiagnostic;
-                        logging::write(logging::Level::Warning, "usb",
-                            std::format(
-                                "quicktime_handshake recovery_error={} control_kick={}",
-                                error.what(), newly_activated_libusb0));
-                    }
-                }
-                if (protocol.state() == quicktime::SessionState::WaitingForPing &&
-                    std::chrono::steady_clock::now() >= ping_deadline) {
-                    if (ping_recovery_write_timed_out)
-                        throw std::runtime_error(LibUsb0WriteTimeoutDiagnostic);
-                    throw std::runtime_error("QuickTime endpoint opened but iPhone sent no PING; keep the device unlocked");
-                }
-                continue;
             }
             const auto packet_batch_started = std::chrono::steady_clock::now();
             const auto packets = decoder.push(std::span(read_buffer).first(count));
@@ -3227,6 +3182,41 @@ void CaptureSession::run(std::stop_token stop_token) noexcept {
                     std::chrono::steady_clock::now() - packet_batch_started).count());
             request_fast_reconnect_for_missing_frame_rate();
             detect_streaming_media_silence();
+            // Consume a PING or CWPA in this read before evaluating the deadline.
+            const auto ping_action = ping_watchdog.poll(protocol, frame_check_at, count == 0);
+            if (ping_action == detail::QuickTimePingWatchdog::Action::SendPing) {
+                const bool control_kick = newly_activated_libusb0 && count == 0;
+                try {
+                    // A freshly activated Apple QuickTime configuration
+                    // can expose and claim its bulk pipes before iOS starts
+                    // the endpoint. The reference libusb0 path performs
+                    // this one control kick after the first read timeout.
+                    // Never send it while adopting an existing session.
+                    if (control_kick)
+                        usb->recover_handshake();
+                    usb->write(quicktime::make_ping(), 1000);
+                    logging::write(std::format(
+                        "quicktime_handshake recovery_sent=true control_kick={}",
+                        control_kick));
+                } catch (const std::exception& error) {
+                    // Some libusb0 filter builds report a cancelled OUT
+                    // request while the device still processes the kick.
+                    ping_recovery_write_timed_out = std::string_view(error.what()) == LibUsb0WriteTimeoutDiagnostic;
+                    logging::write(logging::Level::Warning, "usb",
+                        std::format(
+                            "quicktime_handshake recovery_error={} control_kick={}",
+                            error.what(), control_kick));
+                }
+            } else if (ping_action == detail::QuickTimePingWatchdog::Action::Timeout) {
+                if (ping_recovery_write_timed_out)
+                    throw std::runtime_error(LibUsb0WriteTimeoutDiagnostic);
+                // A fast reconnect may still carry the prior decoder stage.
+                failure_stage = FailureStage::QuickTimeHandshake;
+                failure_kind = FailureKind::Timeout;
+                failure_code = -2104;
+                throw std::runtime_error("QuickTime endpoint opened but iPhone sent no PING; keep the device unlocked");
+            }
+            if (count == 0) continue;
             const auto probed_size = display_reconfigure.pending() ? 0 :
                 native_probe_size_.exchange(0, std::memory_order_acq_rel);
             if (adaptive_display && probed_size != 0 && !display_reconfigure.pending()) {

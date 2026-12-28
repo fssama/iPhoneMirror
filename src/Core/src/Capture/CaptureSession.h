@@ -185,6 +185,35 @@ private:
     std::atomic_bool failed_{};
 };
 
+// An adopted QuickTime endpoint can deliver audio from an earlier session
+// without a single empty read. Check the handshake after each decoded batch.
+class QuickTimePingWatchdog final {
+public:
+    using Clock = std::chrono::steady_clock;
+    enum class Action { None, SendPing, Timeout };
+
+    explicit QuickTimePingWatchdog(Clock::time_point start) noexcept : start_(start) {}
+
+    void restart_after_ping(Clock::time_point now) noexcept {
+        start_ = now;
+        ping_attempted_ = true;
+    }
+
+    [[nodiscard]] Action poll(const quicktime::SessionProtocol& protocol,
+        Clock::time_point now, bool empty_read) noexcept {
+        if (protocol.state() != quicktime::SessionState::WaitingForPing) return Action::None;
+        if (now - start_ >= std::chrono::seconds(8)) return Action::Timeout;
+        if (ping_attempted_ || now - start_ < std::chrono::seconds(1)) return Action::None;
+        if (!empty_read && protocol.audio_packets() == 0) return Action::None;
+        ping_attempted_ = true;
+        return Action::SendPing;
+    }
+
+private:
+    Clock::time_point start_;
+    bool ping_attempted_{};
+};
+
 class StreamingSilenceWatchdog final {
 public:
     using Clock = std::chrono::steady_clock;

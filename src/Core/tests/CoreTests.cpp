@@ -1421,6 +1421,50 @@ void test_upstream_capture_fixtures() {
         "upstream CVRP frame classified");
 }
 
+void test_quicktime_ping_with_busy_audio() {
+    using namespace iPhoneMirror::quicktime;
+    using namespace std::chrono_literals;
+    using Watchdog = iPhoneMirror::capture::detail::QuickTimePingWatchdog;
+    using Action = Watchdog::Action;
+    const auto start = Watchdog::Clock::time_point{};
+    SessionProtocol session;
+    Watchdog watchdog(start);
+    const auto eat = parse_payload(read_fixture("fixtures/quicktime_video_hack/asyn-eat"));
+    for (int tick = 1; tick <= 400; ++tick) {
+        const auto event = session.process(eat);
+        const auto action = watchdog.poll(session, start + tick * 20ms, false);
+        const auto expected = tick == 50 ? Action::SendPing :
+            tick == 400 ? Action::Timeout : Action::None;
+        check(event.audio_sample && action == expected,
+            "continuous audio cannot suppress the single PING or extend its deadline");
+    }
+    check(session.audio_packets() == 400 && session.need_sent() == 0 && session.video_frames() == 0,
+        "audio without a video clock cannot start video");
+
+    session.reset();
+    Watchdog idle(start);
+    check(idle.poll(session, start + 1s, true) == Action::SendPing &&
+        idle.poll(session, start + 2s, true) == Action::None &&
+        idle.poll(session, start + 8s, true) == Action::Timeout,
+        "idle reads retain the same recovery and timeout budget");
+    idle.restart_after_ping(start + 10s);
+    check(idle.poll(session, start + 11s, true) == Action::None &&
+        idle.poll(session, start + 18s, true) == Action::Timeout,
+        "fast reconnect starts a fresh deadline with its PING already sent");
+
+    Watchdog boundary(start);
+    check(boundary.poll(session, start + 1s, false) == Action::None,
+        "a partial first packet does not trigger an extra PING");
+    (void)session.process(eat);
+    (void)session.process(decode_framed(make_ping()));
+    check(boundary.poll(session, start + 8s, false) == Action::None,
+        "a PING decoded in the deadline batch wins over timeout");
+    (void)session.process(decode_framed(read_fixture("fixtures/quicktime_video_hack/cwpa-request1")));
+    (void)session.process(eat);
+    check(boundary.poll(session, start + 12s, false) == Action::None,
+        "negotiated audio without video stays on the first-frame timeout path");
+}
+
 void test_session_protocol() {
     using namespace iPhoneMirror::quicktime;
     SessionProtocol session(SessionOptions{.requested_width = 1920, .requested_height = 1080});
@@ -4253,6 +4297,7 @@ int main(int argc, char** argv) {
         test_bundled_decoder_cadence();
         test_coremedia();
         test_upstream_capture_fixtures();
+        test_quicktime_ping_with_busy_audio();
         test_session_protocol();
         test_preview_frame_identity();
         test_interpolation_clock();
